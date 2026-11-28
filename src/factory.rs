@@ -1,6 +1,8 @@
 use crate::graph::{Graph, NodeId, Operation, Shape};
+use serde::{Deserialize, Serialize};
 
 /// The graph and standard node handles produced by an architecture factory.
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct ModelFactoryResult {
     pub graph: Graph,
     pub input: NodeId,
@@ -142,5 +144,26 @@ mod tests {
         assert_eq!(model.graph.shape_of(model.prediction).rows_cols(8), (8, 1));
         assert_eq!(model.graph.shape_of(model.target).rows_cols(8), (8, 1));
         assert_eq!(model.graph.shape_of(model.cost), Shape::fixed(1, 1));
+    }
+
+    #[test]
+    fn factory_result_serializes_graph_and_node_handles() {
+        let model = MlpCfg {
+            n_inputs: 2,
+            n_output: 1,
+            hidden_layers: vec![],
+        }
+        .build();
+
+        let json = serde_json::to_value(&model).unwrap();
+        let graph = json.get("graph").unwrap();
+        assert_eq!(graph["nodes"].as_array().unwrap().len(), 7);
+        assert_eq!(graph["ids"].as_array().unwrap().len(), 7);
+        for handle in ["input", "target", "prediction", "cost"] {
+            assert!(
+                json.get(handle).is_some(),
+                "missing serialized {handle} node handle"
+            );
+        }
     }
 }
