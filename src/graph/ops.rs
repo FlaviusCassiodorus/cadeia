@@ -1,27 +1,30 @@
 use crate::matrix::{
-    Element, MatrixView, MatrixViewMut, MatrixViewRead, MatrixViewWrite, add_broadcast_assign,
-    sum_broadcast_assign,
+    Element, MatrixView, MatrixViewMut, MatrixViewRead, MatrixViewWrite, ScalarElement,
+    add_broadcast_assign, sum_broadcast_assign,
 };
 
 use super::graph_impl::{NodeId, Shape, broadcast_dim};
+use serde::{Deserialize, Serialize};
 
 pub(crate) const MAX_OPERATION_INPUTS: usize = 2;
 
-fn softmax_row_stats<K: Element>(logits: &MatrixView<'_, K>, row: usize) -> (f64, f64) {
+fn softmax_row_stats<K: ScalarElement>(logits: &MatrixView<'_, K>, row: usize) -> (K, K) {
     let cols = logits.layout().cols();
     // e^z / sum_j(e^z_j) remains unchanged if we subtract m from each z_j
     // since e^(z-m) = e^z * e^{-m}
     // and this we way we make all exponents less than 1 and prevent overflow
-    let max_logit = (0..cols)
-        .map(|j| logits.at(row, j).to_f64())
-        .fold(f64::NEG_INFINITY, f64::max);
-    let exp_sum = (0..cols)
-        .map(|j| (logits.at(row, j).to_f64() - max_logit).exp())
-        .sum();
+    let max_logit = (1..cols).fold(logits.at(row, 0), |max_logit, j| {
+        let logit = logits.at(row, j);
+        if logit > max_logit { logit } else { max_logit }
+    });
+    let mut exp_sum = K::zero();
+    for j in 0..cols {
+        exp_sum += (logits.at(row, j) - max_logit).exp();
+    }
     (max_logit, exp_sum)
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub enum Operation {
     MatMul(NodeId, NodeId),
     Add(NodeId, NodeId),
@@ -99,7 +102,7 @@ impl Operation {
 }
 
 pub(crate) trait NodeStorage {
-    type K: Element;
+    type K: ScalarElement;
     // This function makes sense to exist given the current API
     #[allow(dead_code)]
     fn get_grad(&self, node_id: NodeId) -> Option<MatrixView<'_, Self::K>>;
@@ -222,8 +225,7 @@ impl Operation {
                     for i in 0..nrows {
                         let (max_logit, exp_sum) = softmax_row_stats(z, i);
                         for j in 0..y.layout().cols() {
-                            let p =
-                                S::K::from_f64((z.at(i, j).to_f64() - max_logit).exp() / exp_sum);
+                            let p = (z.at(i, j) - max_logit).exp() / exp_sum;
                             *grad_z.get_mut(i, j) += (p - y.at(i, j)) * scale;
                         }
                     }
@@ -309,19 +311,19 @@ impl Operation {
                     "cross entropy batch must not be empty"
                 );
                 let n_classes = logits.layout().cols();
-                let mut loss = 0.0;
+                let mut loss = S::K::zero();
 
                 for i in 0..logits.layout().rows() {
-                    let mut target_logit = 0.0;
+                    let mut target_logit = S::K::zero();
                     for j in 0..n_classes {
-                        target_logit += labels.at(i, j).to_f64() * logits.at(i, j).to_f64();
+                        target_logit += labels.at(i, j) * logits.at(i, j);
                     }
                     let (max_logit, exp_sum) = softmax_row_stats(logits, i);
                     let log_sum_exp = max_logit + exp_sum.ln();
                     loss += log_sum_exp - target_logit;
                 }
-                loss /= logits.layout().rows() as f64;
-                *out.get_mut(0, 0) = S::K::from_f64(loss);
+                loss /= S::K::from_usize(logits.layout().rows());
+                *out.get_mut(0, 0) = loss;
             }
             Operation::NormL1(a, coefficient) => {
                 let (mut out, inputs) = storage.get_val_output_and_inputs(out_id, &[a]);

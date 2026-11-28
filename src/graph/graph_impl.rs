@@ -1,6 +1,7 @@
 use super::ops::Operation;
+use serde::{Deserialize, Serialize};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
 pub enum Dim {
     BATCH,
     N(usize),
@@ -14,7 +15,7 @@ impl Dim {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
 pub struct Shape {
     pub(super) rows: Dim,
     pub(super) cols: Dim,
@@ -41,13 +42,14 @@ impl Shape {
     }
 }
 
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub enum Node {
     Input(Shape),
     Param(Shape),
     Operation(Operation),
 }
 
-#[derive(Default)]
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
 pub struct Graph {
     /// INVARIANT: the nodes are in topological order because to build one we need the NodeIds of the previous
     nodes: Vec<Node>,
@@ -151,7 +153,7 @@ pub(super) fn broadcast_dim(lhs: Dim, rhs: Dim) -> Dim {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Hash, Serialize)]
 pub struct NodeId(usize);
 
 #[cfg(test)]

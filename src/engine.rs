@@ -3,17 +3,21 @@ use crate::graph::{
     NodeStorageValueView,
 };
 use crate::matrix::{
-    Element, MatrixOwned, MatrixView, MatrixViewMut, MatrixViewRead, MatrixViewWrite,
+    Element, MatrixOwned, MatrixView, MatrixViewMut, MatrixViewRead, MatrixViewWrite, ScalarElement,
 };
+use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::io::{self, Write};
 
-/// Scalar types supported by the engine's fitting and prediction APIs.
-pub trait FloatElement: Element + std::fmt::Display {}
-impl FloatElement for f32 {}
-impl FloatElement for f64 {}
-
 pub type ParamsInitializer<K = f64> = Box<dyn FnMut(&mut MatrixViewMut<'_, K>)>;
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct SavedParameter<K> {
+    pub node_id: NodeId,
+    pub rows: usize,
+    pub cols: usize,
+    pub values: Vec<K>,
+}
 
 pub struct FitCfg<K = f64> {
     pub n_epochs: u32,
@@ -33,7 +37,7 @@ pub struct Data<'a, K = f64> {
     inputs: HashMap<NodeId, MatrixView<'a, K>>,
     n: usize,
 }
-impl<'a, K: FloatElement> Data<'a, K> {
+impl<'a, K: ScalarElement> Data<'a, K> {
     pub fn new(inputs: HashMap<NodeId, MatrixView<'a, K>>) -> Self {
         let n = inputs
             .values()
@@ -80,7 +84,7 @@ struct FitState<K> {
     batch_size: usize,
 }
 
-impl<K: FloatElement> FitState<K> {
+impl<K: ScalarElement> FitState<K> {
     fn new(graph: &Graph, batch_size: usize) -> Self {
         let mut values = Vec::new();
         let mut grads = Vec::new();
@@ -153,7 +157,7 @@ fn batch_indices(n: usize, b: usize) -> impl Iterator<Item = (usize, usize)> {
         .filter_map(move |start| (start + b <= n).then_some((start, start + b)))
 }
 
-impl<K: FloatElement> NodeStorage for FitState<K> {
+impl<K: ScalarElement> NodeStorage for FitState<K> {
     type K = K;
     fn get_grad(&self, node_id: NodeId) -> Option<MatrixView<'_, K>> {
         self.storage.grads[self.positions[&node_id]]
@@ -241,7 +245,7 @@ impl<K: FloatElement> NodeStorage for FitState<K> {
     }
 }
 
-impl<K: FloatElement> Engine<K> {
+impl<K: ScalarElement> Engine<K> {
     pub fn new(graph: Graph, node_out: NodeId, node_cost: NodeId, verbose: u8) -> Self {
         Self {
             graph,
@@ -250,6 +254,64 @@ impl<K: FloatElement> Engine<K> {
             verbose,
             state: None,
         }
+    }
+
+    /// Restore saved parameters into an engine state allocated for `batch_size` rows.
+    pub fn restore_parameters(
+        &mut self,
+        parameters: &[SavedParameter<K>],
+        batch_size: usize,
+    ) -> Result<(), String> {
+        if batch_size == 0 {
+            return Err("prediction row count must be greater than zero".to_owned());
+        }
+        let mut state = FitState::new(&self.graph, batch_size);
+        let expected: HashSet<NodeId> = self
+            .graph
+            .traverse(None)
+            .filter_map(|(node_id, node)| matches!(node, Node::Param(_)).then_some(*node_id))
+            .collect();
+        let mut seen = HashSet::new();
+        for parameter in parameters {
+            if !expected.contains(&parameter.node_id) {
+                return Err(format!(
+                    "saved parameter node {:?} is not a parameter in the graph",
+                    parameter.node_id
+                ));
+            }
+            if !seen.insert(parameter.node_id) {
+                return Err(format!(
+                    "saved parameter node {:?} appears more than once",
+                    parameter.node_id
+                ));
+            }
+            let (rows, cols) = self.graph.shape_of(parameter.node_id).rows_cols(batch_size);
+            if (parameter.rows, parameter.cols) != (rows, cols) {
+                return Err(format!(
+                    "saved parameter node {:?} has dimensions {}x{}, expected {}x{}",
+                    parameter.node_id, parameter.rows, parameter.cols, rows, cols
+                ));
+            }
+            let count = rows
+                .checked_mul(cols)
+                .ok_or_else(|| "parameter dimensions overflow".to_owned())?;
+            if parameter.values.len() != count {
+                return Err(format!(
+                    "saved parameter node {:?} has {} values, expected {count}",
+                    parameter.node_id,
+                    parameter.values.len()
+                ));
+            }
+            let mut values = state.get_mut_val(parameter.node_id);
+            for (index, value) in parameter.values.iter().enumerate() {
+                *values.get_mut(index / cols, index % cols) = *value;
+            }
+        }
+        if seen != expected {
+            return Err("saved model is missing one or more graph parameters".to_owned());
+        }
+        self.state = Some(state);
+        Ok(())
     }
     fn forward_pass(&mut self, data: &Data<'_, K>, out_id: NodeId) {
         let expected_rows = self.state.as_ref().unwrap().batch_size;
@@ -361,6 +423,32 @@ impl<K: FloatElement> Engine<K> {
         self.forward_pass(input, node_out);
         Some(self.state.as_ref().unwrap().get_val(node_out))
     }
+
+    /// Copy the fitted parameter matrices into a serializable representation.
+    pub fn saved_parameters(&self) -> Option<Vec<SavedParameter<K>>> {
+        let state = self.state.as_ref()?;
+        Some(
+            self.graph
+                .traverse(None)
+                .filter_map(|(node_id, node)| {
+                    if let Node::Param(_) = node {
+                        let values = state.get_val(*node_id);
+                        let rows = values.layout().rows();
+                        let cols = values.layout().cols();
+                        let data = values.data().to_vec();
+                        Some(SavedParameter {
+                            node_id: *node_id,
+                            rows,
+                            cols,
+                            values: data,
+                        })
+                    } else {
+                        None
+                    }
+                })
+                .collect(),
+        )
+    }
 }
 
 #[cfg(test)]
@@ -459,7 +547,7 @@ mod tests {
         assert!(expected.as_view().eq_matrix(&actual));
     }
 
-    fn fit_predict_float<K: FloatElement>() {
+    fn fit_predict_float<K: ScalarElement>() {
         let mut graph = Graph::default();
         let input_id = graph.add_input(crate::graph::Shape::batch_rows(1));
         let weight_id = graph.add_param(crate::graph::Shape::fixed(1, 1));

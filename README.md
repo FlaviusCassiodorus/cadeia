@@ -10,7 +10,7 @@ The name `cadeia` comes from the fact that *regra em cadeia* means *chain rule* 
 
 ## Main Components
 
-The project is planned around four main components:
+The library is planned around four main components:
 
 - **Matrix** -- storage, views, layouts, and matrix operations (e.g., addition).
 - **Computational Graph** -- building the computational graph (which can be a neural network).
@@ -18,11 +18,44 @@ The project is planned around four main components:
 - **Predict** -- running the graph against (possibly new) input data.
 
 ## Running
-Once all components are ready, a convenient CLI tool will be made available.
+
+The main binary is a CLI exposing a factory to build a pre-defined set of supported computational graphs. It also lets one fit, predict and compute classification/regression metrics.
+An end-to-end example using the MNIST dataset (run `data/get_mnist.py` to get it) is presented below (run the commands from the repository root):
+
+```sh
+cargo build --release
+mkdir -p data/data/cli
+
+./target/release/cadeia graph mlp \
+    --n-features 784 \
+    --n-target 10 \
+    --hidden 50,50 \
+    --out data/data/cli/mnist_mlp.json
+
+./target/release/cadeia fit \
+    --graph data/data/cli/mnist_mlp.json \
+    --learning-rate 0.01 \
+    --epochs 10 \
+    --batch 50 \
+    --n-rows 1000 \
+    --input data/data/mnist/X_train.bin \
+    --target data/data/mnist/y_train.bin \
+    --out data/data/cli/mnist_fit.json
+
+./target/release/cadeia predict \
+    --model data/data/cli/mnist_fit.json \
+    --input data/data/mnist/X_test.bin \
+    --out data/data/cli/mnist_predictions.bin
+
+./target/release/cadeia metrics \
+    --prediction data/data/cli/mnist_predictions.bin \
+    --target data/data/mnist/y_test.bin \
+    --kind classification
+```
 
 ## Examples and Tests
 
-There will be examples to see the main components in action and learn how to interact with the API.
+The examples folder contains examples to see the main components in action and learn how to interact with the API.
 
 For instance, to run the matrix example:
 ```sh
